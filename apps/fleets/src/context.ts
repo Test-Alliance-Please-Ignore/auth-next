@@ -6,6 +6,8 @@ export type Env = SharedHonoEnv & {
 	DATABASE_URL: string
 	FLEETS: DurableObjectNamespace
 	FLEET_MONITOR: DurableObjectNamespace
+	PREDICTION_MARKETS: DurableObjectNamespace
+	CORE: DurableObjectNamespace
 	EVE_TOKEN_STORE: DurableObjectNamespace
 	ESI: DurableObjectNamespace
 	ESI_TYPE_RESOLVER: DurableObjectNamespace

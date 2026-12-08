@@ -74,6 +74,25 @@ export type AwardBonusResult =
 	| { awarded: true; userId: string; amount: string; balanceAfter: string }
 	| { awarded: false; reason: 'NO_ELIGIBLE_WALLETS' | 'INSUFFICIENT_HOUSE_FUNDS' }
 
+export interface FleetPointsInput {
+	/** Core user id (wallet owner) receiving the credit. */
+	targetUserId: string
+	/** Positive integer amount as a decimal string. */
+	amount: string
+	/**
+	 * Deterministic per-credit key, `fleet:{trackingSessionId}:{characterId}:{ordinal}`.
+	 * A repeat call with the same (user, amount, type) returns `deduped: true` and moves
+	 * nothing; a reused key with a different payload throws IDEMPOTENCY_KEY_CONFLICT.
+	 */
+	idempotencyKey: string
+	/** EVE tracking session the time was accrued in (audit metadata). */
+	trackingSessionId: string
+	/** EVE fleet id (audit metadata). */
+	fleetId: string
+	/** EVE character that earned the time (audit metadata; may differ from targetUserId for alts). */
+	characterId: string
+}
+
 export interface CreateMarketInput {
 	createdBy: string
 	question: string
@@ -509,6 +528,15 @@ export interface PredictionMarkets {
 	 * reason) or an infra failure.
 	 */
 	awardRandomBonus(input: AwardBonusInput): Promise<AwardBonusResult>
+	/**
+	 * Credit prediction-market points for fleet participation. A system-issued grant: no
+	 * actor, lazily creates the wallet, and the target may be any member EXCEPT the
+	 * house/system wallet. Idempotent by `idempotencyKey` — a repeat call with the same
+	 * (user, amount, type) returns `deduped: true` and moves nothing; a reused key with a
+	 * different payload throws IDEMPOTENCY_KEY_CONFLICT. Booked as a `grant` ledger line
+	 * with metadata `{ source: 'fleet', trackingSessionId, fleetId, characterId }`.
+	 */
+	awardFleetPoints(input: FleetPointsInput): Promise<{ balance: string; deduped: boolean }>
 	createMarket(input: CreateMarketInput): Promise<MarketDetail>
 	/**
 	 * Edit a non-terminal market's safe fields (closing time / question / description). `closesAt` is

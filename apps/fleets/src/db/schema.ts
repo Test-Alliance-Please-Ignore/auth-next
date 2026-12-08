@@ -1,4 +1,14 @@
-import { boolean, index, integer, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core'
+import {
+	boolean,
+	index,
+	integer,
+	numeric,
+	pgTable,
+	text,
+	timestamp,
+	uniqueIndex,
+	uuid,
+} from 'drizzle-orm/pg-core'
 
 /**
  * Database schema for the fleets worker
@@ -121,7 +131,7 @@ export const fleetTrackingSessionEvents = pgTable(
 		),
 		characterIdIdx: index('fleet_tracking_session_events_character_id_idx').on(table.characterId),
 		observedAtIdx: index('fleet_tracking_session_events_observed_at_idx').on(table.observedAt),
-	}),
+	})
 )
 
 /**
@@ -153,7 +163,7 @@ export const fleetCommanderEvents = pgTable(
 			table.commanderCharacterId
 		),
 		observedAtIdx: index('fleet_commander_events_observed_at_idx').on(table.observedAt),
-	}),
+	})
 )
 
 /**
@@ -184,11 +194,11 @@ export const fleetCommanderAccessAnchors = pgTable(
 		trackingSessionIdIdx: index('fleet_commander_access_anchors_tracking_session_id_idx').on(
 			table.trackingSessionId
 		),
-		commanderCharacterIdIdx: index(
-			'fleet_commander_access_anchors_commander_character_id_idx'
-		).on(table.commanderCharacterId),
+		commanderCharacterIdIdx: index('fleet_commander_access_anchors_commander_character_id_idx').on(
+			table.commanderCharacterId
+		),
 		lastSeenAtIdx: index('fleet_commander_access_anchors_last_seen_at_idx').on(table.lastSeenAt),
-	}),
+	})
 )
 
 /**
@@ -323,6 +333,58 @@ export const fleetMemberShipEvents = pgTable(
 		endedAtIdx: index('fleet_member_ship_events_ended_at_idx').on(table.endedAt),
 	})
 )
+/**
+ * Fleet point credits table
+ *
+ * Accrual bookkeeping for fleet-participation points that are granted into the
+ * prediction-markets wallet. One row per (tracking session, character). This is NOT a
+ * money store — the prediction-markets ledger remains the sole financial audit trail;
+ * this table is a watermark + claim/outbox record that makes the cross-database
+ * (fleets Neon -> prediction-markets Neon) credit crash-safe.
+ *
+ * Lifecycle per row: 'active' (idle, accrual ticking) -> 'pending' (credit claimed and
+ * about to be sent via the PredictionMarkets DO RPC) -> 'active' (settled, watermark
+ * advanced) ... -> 'settled' (session ended and fully reconciled, terminal). A 'pending'
+ * row that survived a crash is recovered by re-sending the stored pending payload; the
+ * prediction-markets ledger's unique idempotency key makes that retry a no-op if the
+ * money already moved.
+ */
+export const fleetPointCredits = pgTable(
+	'fleet_point_credits',
+	{
+		id: uuid('id').defaultRandom().primaryKey(),
+		trackingSessionId: uuid('tracking_session_id')
+			.notNull()
+			.references(() => fleetTrackingSessions.id, { onDelete: 'cascade' }),
+		/** EVE character that earned the time. */
+		characterId: text('character_id').notNull(),
+		/** Core user id resolved from the character; null until resolved (permanently null for pilots without a core account). */
+		userId: uuid('user_id'),
+		/** 'active' (idle) | 'pending' (credit in flight / awaiting recovery) | 'settled' (session done, fully reconciled). */
+		status: text('status').notNull().default('active'),
+		/** Elapsed in-fleet seconds represented by the LAST SUCCESSFULLY credited amount. */
+		creditedSeconds: integer('credited_seconds').notNull().default(0),
+		/** Cumulative points credited so far (decimal string). */
+		pointsCredited: numeric('points_credited').notNull().default('0'),
+		/** Ordinal of the last successful credit; also the idempotency-key discriminator. */
+		creditOrdinal: integer('credit_ordinal').notNull().default(0),
+		// --- In-flight (outbox) fields; meaningful only while status = 'pending' ---
+		pendingOrdinal: integer('pending_ordinal'),
+		pendingAmount: numeric('pending_amount'),
+		pendingElapsedSeconds: integer('pending_elapsed_seconds'),
+		pendingIdempotencyKey: text('pending_idempotency_key'),
+		createdAt: timestamp('created_at').defaultNow().notNull(),
+		updatedAt: timestamp('updated_at').defaultNow().notNull(),
+	},
+	(table) => ({
+		sessionCharacterUnique: uniqueIndex('fleet_point_credits_session_character_uq').on(
+			table.trackingSessionId,
+			table.characterId
+		),
+		statusIdx: index('fleet_point_credits_status_idx').on(table.status),
+		userIdIdx: index('fleet_point_credits_user_id_idx').on(table.userId),
+	})
+)
 
 // Export schema object for Drizzle
 export const schema = {
@@ -334,4 +396,8 @@ export const schema = {
 	fleetSummaries,
 	fleetMemberHistory,
 	fleetMemberShipEvents,
+	fleetPointCredits,
 }
+
+export type FleetPointCredit = typeof fleetPointCredits.$inferSelect
+export type NewFleetPointCredit = typeof fleetPointCredits.$inferInsert

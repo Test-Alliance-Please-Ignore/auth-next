@@ -8,18 +8,17 @@ import { createDb } from './db'
 import { fleetCommanderAccessAnchors, fleetSummaries, fleetTrackingSessions } from './db/schema'
 import { FleetsDO } from './durable-object'
 import { FleetMonitorDO } from './fleet-monitor'
+import { FLEET_POINTS_TICK_CRON, runFleetPointsAccrual } from './points-accrual'
 
 import type { FleetMonitor } from '@repo/fleets'
 import type { App, Env } from './context'
 
 const app = new Hono<App>()
-	.use(
-		'*',
-		(c, next) =>
-			withWorkersLogger(c.env.NAME, {
-				environment: c.env.ENVIRONMENT,
-				release: c.env.SENTRY_RELEASE,
-			})(c, next)
+	.use('*', (c, next) =>
+		withWorkersLogger(c.env.NAME, {
+			environment: c.env.ENVIRONMENT,
+			release: c.env.SENTRY_RELEASE,
+		})(c, next)
 	)
 	.onError(withOnError())
 	.notFound(withNotFound())
@@ -96,12 +95,12 @@ export async function sweepStaleFleetMonitors(
 			fleetId: fleetTrackingSessions.fleetId,
 		})
 		.from(fleetTrackingSessions)
-		.where(and(isNotNull(fleetTrackingSessions.fleetId), eq(fleetTrackingSessions.status, 'active')))
+		.where(
+			and(isNotNull(fleetTrackingSessions.fleetId), eq(fleetTrackingSessions.status, 'active'))
+		)
 
 	const activeFleetIds = new Set(
-		activeRows
-			.map((row) => row.fleetId)
-			.filter((fleetId): fleetId is string => fleetId !== null)
+		activeRows.map((row) => row.fleetId).filter((fleetId): fleetId is string => fleetId !== null)
 	)
 
 	const endedRows = await db
@@ -137,7 +136,9 @@ export async function sweepStaleFleetMonitors(
 		if (row.fleetId) candidateFleetIds.add(row.fleetId)
 	}
 
-	const staleFleetIds = Array.from(candidateFleetIds).filter((fleetId) => !activeFleetIds.has(fleetId))
+	const staleFleetIds = Array.from(candidateFleetIds).filter(
+		(fleetId) => !activeFleetIds.has(fleetId)
+	)
 
 	let terminated = 0
 	for (const fleetId of staleFleetIds) {
@@ -165,13 +166,20 @@ export async function sweepStaleFleetMonitors(
 export default {
 	fetch: app.fetch.bind(app),
 	async scheduled(event: ScheduledEvent, env: Env): Promise<void> {
-		if (event.cron !== '0 */6 * * *') {
+		if (event.cron === '0 */6 * * *') {
+			const result = await sweepStaleFleetMonitors(env)
+			if (result.scanned > 0 || result.terminated > 0) {
+				logger.info('[Fleets:Scheduled] Swept stale fleet monitors', result)
+			}
 			return
 		}
 
-		const result = await sweepStaleFleetMonitors(env)
-		if (result.scanned > 0 || result.terminated > 0) {
-			logger.info('[Fleets:Scheduled] Swept stale fleet monitors', result)
+		if (event.cron === FLEET_POINTS_TICK_CRON) {
+			const result = await runFleetPointsAccrual(env)
+			if (result.credited > 0 || result.recovered > 0 || result.settled > 0 || result.failed > 0) {
+				logger.info('[Fleets:Points] Fleet points accrual pass', result)
+			}
+			return
 		}
 	},
 }
