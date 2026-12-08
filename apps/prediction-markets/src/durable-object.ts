@@ -17,6 +17,7 @@ import type {
 	BetView,
 	CreateMarketInput,
 	DetailedBetView,
+	FleetPointsInput,
 	GlobalLedgerOpts,
 	GlobalLedgerRow,
 	GrantPointsInput,
@@ -167,6 +168,10 @@ export class PredictionMarketsDO extends DurableObject<Env> implements Predictio
 
 	async awardRandomBonus(input: AwardBonusInput): Promise<AwardBonusResult> {
 		return wallet.awardRandomBonus(this.deps, input)
+	}
+
+	async awardFleetPoints(input: FleetPointsInput): Promise<{ balance: string; deduped: boolean }> {
+		return wallet.awardFleetPoints(this.deps, input)
 	}
 
 	async createMarket(input: CreateMarketInput): Promise<MarketDetail> {

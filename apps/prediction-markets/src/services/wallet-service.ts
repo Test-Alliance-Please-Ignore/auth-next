@@ -9,7 +9,12 @@ import { ONBOARDING_GRANT, ONBOARDING_REASON, SYSTEM_ACTOR } from './context'
 import { getWalletBalance } from './read-service'
 import { creditWallet, lockWallet, transfer } from './transaction-service'
 
-import type { AwardBonusInput, AwardBonusResult, GrantPointsInput } from '@repo/prediction-markets'
+import type {
+	AwardBonusInput,
+	AwardBonusResult,
+	FleetPointsInput,
+	GrantPointsInput,
+} from '@repo/prediction-markets'
 import type { PmDeps } from './context'
 
 export async function grantPoints(
@@ -78,6 +83,89 @@ export async function grantPoints(
 		if (!isExpectedError(error)) {
 			captureException(error as Error, {
 				tags: { durableObject: 'PredictionMarketsDO', method: 'grantPoints' },
+			})
+		}
+		throw error
+	}
+}
+
+/**
+ * Credit prediction-market points for fleet participation (system-issued grant from the
+ * fleets worker's accrual job).
+ *
+ * Newly MINTED points, like `onboardUser` — not a wallet-to-wallet transfer — so they are
+ * booked as `type: 'grant'` with metadata `{ source: 'fleet', trackingSessionId, fleetId,
+ * characterId }`. The caller is a machine (the fleets cron), so there is no actorUserId or
+ * self-target check; the only invariant carried over is that the house/system wallet is
+ * never a credit target (its balance must stay meaningful: Σ collected rake/dust).
+ *
+ * Shares the exact lock-before-idempotency-precheck machinery of `grantPoints`: the wallet
+ * row is ensured + locked `FOR UPDATE` before the ledger-key check, so a concurrent pass
+ * with the same key dedupes gracefully against the winner's committed row instead of
+ * racing into a raw ledger unique-violation. A repeated key must match the original
+ * (user, amount, type) — otherwise a reused/forged key would silently drop a real credit.
+ * `deduped: true` (both "already credited" and "credit landing now") is a success outcome
+ * the fleets recovery path relies on when replaying a crashed claim.
+ */
+export async function awardFleetPoints(
+	deps: PmDeps,
+	input: FleetPointsInput
+): Promise<{ balance: string; deduped: boolean }> {
+	if (!isPositiveIntegerString(input.amount)) {
+		throw new PmError('INVALID_AMOUNT')
+	}
+	// The house/system wallet is an accumulator for rake + dust; never a fleet-points target.
+	if (input.targetUserId === SYSTEM_WALLET_USER_ID) {
+		throw new PmError('SYSTEM_TARGET_FORBIDDEN')
+	}
+	try {
+		return await deps.db.transaction(async (tx) => {
+			// Ensure the wallet row exists, then lock it FOR UPDATE. Locking BEFORE the
+			// idempotency pre-check serializes concurrent credits to the same user, so a losing
+			// race sees the winner's committed ledger row here and dedupes gracefully.
+			const locked = await lockWallet(tx, input.targetUserId)
+
+			if (input.idempotencyKey) {
+				const [existing] = await tx
+					.select()
+					.from(pmLedger)
+					.where(eq(pmLedger.idempotencyKey, input.idempotencyKey))
+					.limit(1)
+				if (existing) {
+					const same =
+						existing.type === 'grant' &&
+						existing.userId === input.targetUserId &&
+						parseAmount(existing.amount) === parseAmount(input.amount)
+					if (!same) {
+						throw new PmError('IDEMPOTENCY_KEY_CONFLICT')
+					}
+					return { balance: locked.balance, deduped: true }
+				}
+			}
+
+			// Wallet already exists and is locked FOR UPDATE above, so skip the lazy upsert.
+			const { balanceAfter } = await creditWallet(tx, {
+				userId: input.targetUserId,
+				amount: parseAmount(input.amount),
+				type: 'grant',
+				idempotencyKey: input.idempotencyKey,
+				metadata: {
+					source: 'fleet',
+					trackingSessionId: input.trackingSessionId,
+					fleetId: input.fleetId,
+					characterId: input.characterId,
+				},
+				ensureWallet: false,
+			})
+
+			return { balance: balanceAfter ?? locked.balance, deduped: false }
+		})
+	} catch (error) {
+		// A mismatched idempotency key is a caller-side recovery outcome (the fleets job
+		// replaying a crashed claim with a stale key), not an infra failure — don't page on it.
+		if (!isExpectedError(error)) {
+			captureException(error as Error, {
+				tags: { durableObject: 'PredictionMarketsDO', method: 'awardFleetPoints' },
 			})
 		}
 		throw error

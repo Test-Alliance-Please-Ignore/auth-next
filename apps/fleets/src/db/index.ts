@@ -15,3 +15,4 @@ export function createDb(databaseUrl: string): DbClient<typeof schema> {
 
 export { schema }
 export type { DbClient }
+export type { FleetPointCredit, NewFleetPointCredit } from './schema'

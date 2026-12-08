@@ -26,6 +26,19 @@
 				"class_name": "FleetMonitor"
 			},
 			{
+				// Fleet points accrual: credits prediction-market points into member wallets
+				// (apps/prediction-markets owns pm_wallets/pm_ledger; the RPC is the only write path).
+				"name": "PREDICTION_MARKETS",
+				"class_name": "PredictionMarkets",
+				"script_name": "prediction-markets"
+			},
+			{
+				// Fleet points accrual: resolves EVE characterId -> core userId (wallet owner).
+				"name": "CORE",
+				"class_name": "Core",
+				"script_name": "core"
+			},
+			{
 				"name": "EVE_TOKEN_STORE",
 				"class_name": "EveTokenStore",
 				"script_name": "eve-token-store"
@@ -68,6 +81,6 @@
 		}
 	],
 	"triggers": {
-		"crons": ["0 */6 * * *"]
+		"crons": ["0 */6 * * *", "*/15 * * * *"]
 	}
 }
