@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { buildIdempotencyKey, owedPoints, runFleetPointsAccrual } from '../../points-accrual'
-
-import type { Core } from '@repo/core'
-import type { PredictionMarkets } from '@repo/prediction-markets'
+import {
+	buildFleetPointsDm,
+	buildIdempotencyKey,
+	owedPoints,
+	runFleetPointsAccrual,
+} from '../../points-accrual'
 
 /**
  * Unit tests for the fleet points accrual pass (apps/fleets/src/points-accrual.ts).
@@ -132,20 +134,28 @@ function createDbMock() {
 	}
 }
 
-function createEnv(db: ReturnType<typeof createDbMock>) {
+function createEnv(
+	db: ReturnType<typeof createDbMock>,
+	over?: { dmResult?: { success: boolean; error?: string } }
+) {
 	harness.currentDb = db
 	const PREDICTION_MARKETS = {} as DurableObjectNamespace
 	const CORE = {} as DurableObjectNamespace
+	const DISCORD = {} as DurableObjectNamespace
 	registerStub(PREDICTION_MARKETS, 'default', {
 		awardFleetPoints: vi.fn(async () => ({ balance: '20', deduped: false })),
 	})
 	registerStub(CORE, 'default', {
 		getCharacterOwner: vi.fn(async () => null),
 	})
+	registerStub(DISCORD, 'default', {
+		sendDirectMessage: vi.fn(async () => over?.dmResult ?? { success: true, messageId: 'm1' }),
+	})
 	return {
 		DATABASE_URL: 'postgres://example',
 		PREDICTION_MARKETS,
 		CORE,
+		DISCORD,
 	} as never
 }
 
@@ -159,6 +169,12 @@ function pmStub(env: never) {
 function coreStub(env: never) {
 	const key = `${getNamespaceKey((env as { CORE: object }).CORE)}:default`
 	return harness.stubs.get(key) as { getCharacterOwner: ReturnType<typeof vi.fn> }
+}
+
+/** The Discord stub registered by createEnv, for session-end DM assertions. */
+function discordStub(env: never) {
+	const key = `${getNamespaceKey((env as { DISCORD: object }).DISCORD)}:default`
+	return harness.stubs.get(key) as { sendDirectMessage: ReturnType<typeof vi.fn> }
 }
 
 beforeEach(() => {
@@ -201,7 +217,22 @@ describe('buildIdempotencyKey', () => {
 		expect(buildIdempotencyKey('s1', '9312', 2)).not.toBe(buildIdempotencyKey('s1', '9312', 1))
 		// Distinct namespaces cannot collide (shares the ledger with onboard:{userId} keys).
 		expect(buildIdempotencyKey('s1', '9312', 1)).not.toBe(`onboard:9312`)
-		expect(buildIdempotencyKey('s1', '9312', 1)).not.toBe(buildIdempotencyKey('s1', '9312x', undefined as never))
+		expect(buildIdempotencyKey('s1', '9312', 1)).not.toBe(
+			buildIdempotencyKey('s1', '9312x', undefined as never)
+		)
+	})
+})
+
+describe('buildFleetPointsDm', () => {
+	it('states the total points and the floor of accrued minutes', () => {
+		expect(buildFleetPointsDm(40n, 7200)).toBe(
+			'You earned **40 points** for 120 min of fleet participation — spend them in prediction markets.'
+		)
+		// Partial minute floors, never claims credit it did not pay out.
+		expect(buildFleetPointsDm('5', 2999)).toBe(
+			'You earned **5 points** for 49 min of fleet participation — spend them in prediction markets.'
+		)
+		expect(buildFleetPointsDm(0n, 0)).toContain('for 0 min')
 	})
 })
 
@@ -226,13 +257,18 @@ describe('runFleetPointsAccrual', () => {
 			pendingElapsedSeconds: 3600,
 			pendingIdempotencyKey: 'fleet:sess-1:99342:1',
 		}
-		const afterRecovery = { ...pendingRow, status: 'active', creditOrdinal: 1, pointsCredited: '12' }
+		const afterRecovery = {
+			...pendingRow,
+			status: 'active',
+			creditOrdinal: 1,
+			pointsCredited: '12',
+		}
 		const pendingPassSettle = { ...afterRecovery, creditOrdinal: 2, pointsCredited: '20' }
 
 		const db = createDbMock()
 		// Row state per pass: pending → recovered (pointsCredited 12, owed(3600)=20 ⇒ fresh claim
 		// of 8 in the SAME recovery pass) → freshly settled (20 ⇒ delta 0 in the sessions pass).
-		db.queues.select = [[sessionRow], [pendingRow], [pendingRow], [pendingPassSettle]]
+		db.queues.select = [[sessionRow], [pendingRow], [pendingRow], [pendingPassSettle], []]
 		// recovery settle → fresh claim → fresh settle
 		db.queues.update = [[afterRecovery], [{ id: 'cred-1' }], [pendingPassSettle]]
 		db.queues.execute = [[{ character_id: '99342', elapsed_seconds: 3600 }]]
@@ -284,7 +320,7 @@ describe('runFleetPointsAccrual', () => {
 		}
 
 		const db = createDbMock()
-		db.queues.select = [[sessionRow], [], [row]]
+		db.queues.select = [[sessionRow], [], [row], []]
 		db.queues.execute = [[{ character_id: '99342', elapsed_seconds: 3600 }]]
 		// The claim CAS returns 0 rows: a concurrent pass already claimed this member.
 		db.queues.update = [[]]
@@ -314,7 +350,7 @@ describe('runFleetPointsAccrual', () => {
 		}
 
 		const db = createDbMock()
-		db.queues.select = [[sessionRow], [], [row]]
+		db.queues.select = [[sessionRow], [], [row], []]
 		db.queues.execute = [[{ character_id: '99346', elapsed_seconds: 7200 }]]
 
 		const env = createEnv(db)
@@ -344,16 +380,111 @@ describe('runFleetPointsAccrual', () => {
 			pendingIdempotencyKey: null,
 		}
 
+		// What the pass-3 notify sweep reads back after the terminal settle: the row as stored,
+		// settled + unnotified.
+		const settledRow = { ...row, status: 'settled' }
+
 		const db = createDbMock()
-		db.queues.select = [[sessionRow], [], [row]]
-		// Two hours elapsed → owed 20, already credited 20 ⇒ delta 0 ⇒ terminal settle.
+		db.queues.select = [[sessionRow], [], [row], [settledRow]]
+		// Two hours elapsed → owed 40, already credited 40 ⇒ delta 0 ⇒ terminal settle.
 		db.queues.execute = [[{ character_id: '99347', elapsed_seconds: 7200 }]]
 		db.queues.update = [[{ id: 'cred-4' }]]
 
 		const env = createEnv(db)
-		const results = await runFleetPointsAccrual(env)
+		const results = await runFleetPointsAccrual(env, { dmsEnabled: true })
 
-		expect(results).toMatchObject({ credited: 0, settled: 1, failed: 0 })
+		expect(results).toMatchObject({ credited: 0, settled: 1, notified: 1, dmFailed: 0, failed: 0 })
 		expect(pmStub(env).awardFleetPoints).not.toHaveBeenCalled()
+		// The terminal settle triggers exactly one session-total DM.
+		expect(discordStub(env).sendDirectMessage).toHaveBeenCalledTimes(1)
+		expect(discordStub(env).sendDirectMessage).toHaveBeenCalledWith('user-1', {
+			content: expect.stringContaining('**40 points**'),
+			allowEveryone: false,
+		})
+		expect(discordStub(env).sendDirectMessage).toHaveBeenCalledWith(
+			'user-1',
+			expect.objectContaining({ content: expect.stringContaining('120 min') })
+		)
+	})
+
+	it('re-DMs an already-settled row whose notify crashed (notifiedAt retry work-list)', async () => {
+		const settledRow = {
+			id: 'cred-5',
+			trackingSessionId: 'sess-5',
+			characterId: '99348',
+			userId: 'user-9',
+			status: 'settled',
+			notifiedAt: null,
+			creditedSeconds: 5400, // 90 min @ 20/h = 30 points
+			pointsCredited: '30',
+			creditOrdinal: 1,
+		}
+
+		const db = createDbMock()
+		// No active/lookback sessions, no pending rows — only the notify sweep has work.
+		db.queues.select = [[], [], [settledRow]]
+
+		const env = createEnv(db)
+		const results = await runFleetPointsAccrual(env, { dmsEnabled: true })
+
+		expect(results).toMatchObject({ credited: 0, settled: 0, notified: 1, dmFailed: 0, failed: 0 })
+		expect(pmStub(env).awardFleetPoints).not.toHaveBeenCalled()
+		expect(discordStub(env).sendDirectMessage).toHaveBeenCalledWith(
+			'user-9',
+			expect.objectContaining({ content: expect.stringContaining('**30 points**') })
+		)
+		// notifiedAt is persisted via update (awaited chain, shifting an empty queue is fine).
+		expect(db.update).toHaveBeenCalledTimes(1)
+	})
+
+	it('counts a failed DM as dmFailed and leaves notifiedAt null for the next-tick retry', async () => {
+		const settledRow = {
+			id: 'cred-6',
+			trackingSessionId: 'sess-6',
+			characterId: '99349',
+			userId: 'user-2',
+			status: 'settled',
+			notifiedAt: null,
+			creditedSeconds: 7200,
+			pointsCredited: '40',
+			creditOrdinal: 2,
+		}
+
+		const db = createDbMock()
+		db.queues.select = [[], [], [settledRow]]
+
+		const env = createEnv(db, { dmResult: { success: false, error: 'closed inbox' } })
+		const results = await runFleetPointsAccrual(env, { dmsEnabled: true })
+
+		expect(results).toMatchObject({ notified: 0, dmFailed: 1, failed: 0 })
+		expect(discordStub(env).sendDirectMessage).toHaveBeenCalledTimes(1)
+		// No notifiedAt write: db.update must NOT have been called.
+		expect(db.update).not.toHaveBeenCalled()
+	})
+
+	it('sends no DMs by default (FLEET_POINTS_DMS_ENABLED is false at rest)', async () => {
+		const settledRow = {
+			id: 'cred-7',
+			trackingSessionId: 'sess-7',
+			characterId: '99350',
+			userId: 'user-3',
+			status: 'settled',
+			notifiedAt: null,
+			creditedSeconds: 7200,
+			pointsCredited: '40',
+			creditOrdinal: 2,
+		}
+
+		const db = createDbMock()
+		db.queues.select = [[], [], [settledRow]]
+
+		const env = createEnv(db)
+		const results = await runFleetPointsAccrual(env) // no options — module default (OFF)
+
+		expect(results).toMatchObject({ notified: 0, dmFailed: 0, failed: 0 })
+		expect(discordStub(env).sendDirectMessage).not.toHaveBeenCalled()
+		// And settled rows keep accumulating notify backpressure-free: the row stays
+		// unnotified, so flipping the flag later back-fills the DMs for old sessions.
+		expect(db.update).not.toHaveBeenCalled()
 	})
 })

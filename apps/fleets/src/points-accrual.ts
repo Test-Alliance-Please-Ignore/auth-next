@@ -1,4 +1,4 @@
-import { and, eq, gte, isNotNull, or, sql } from '@repo/db-utils'
+import { and, eq, gte, isNotNull, isNull, or, sql } from '@repo/db-utils'
 import { getStub, withRpcResult } from '@repo/do-utils'
 import { logger } from '@repo/hono-helpers'
 
@@ -6,6 +6,7 @@ import { createDb } from './db'
 import { fleetPointCredits, fleetTrackingSessions } from './db/schema'
 
 import type { Core } from '@repo/core'
+import type { Discord } from '@repo/discord'
 import type { PredictionMarkets } from '@repo/prediction-markets'
 import type { Env } from './context'
 import type { FleetPointCredit } from './db/schema'
@@ -17,7 +18,9 @@ import type { FleetPointCredit } from './db/schema'
  * prediction-market points, credited directly into each member's live wallet via the
  * PredictionMarkets DO RPC (`awardFleetPoints`). Run from the worker's scheduled handler
  * on `FLEET_POINTS_TICK_CRON` (a 15-minute accrual tick while sessions are active, plus
- * a reconciliation sweep for recently ended sessions).
+ * a reconciliation sweep for recently ended sessions). Mid-session credits are silent;
+ * each fully reconciled ('settled') member gets ONE session-total DM via the Discord DO,
+ * retried within the sweep until delivered (`notifiedAt`).
  *
  * Cross-database crash safety (fleets Neon -> prediction-markets Neon, which cannot
  * share a transaction) follows a claim-credit-settle outbox: the pending payload
@@ -39,11 +42,14 @@ export const FLEET_POINTS_RECONCILE_LOOKBACK_HOURS = 48
 /** Per-tick cap on credit attempts (bounds runtime and cross-DB RPC fan-out). */
 export const FLEET_POINTS_MAX_CREDITS_PER_TICK = 500
 /**
- * Notifications are intentionally unwired (decision: silent crediting). When a
- * notification surface is decided, the settlement branch of
- * {@link processMembershipCredit} is where it slots in.
+ * Session-end DMs (DEFAULT OFF): when enabled, every fully reconciled ('settled') member
+ * gets ONE DM summarizing their session-total points — mid-session tick credits stay
+ * silent (the settled row's cumulative total is the exact final number, so there is no
+ * per-tick drip). Flip to true (or override per call via the accrual options) to turn on.
  */
-export const FLEET_POINTS_NOTIFICATIONS_ENABLED = false
+export const FLEET_POINTS_DMS_ENABLED = false
+/** Per-tick cap on session-end DMs (bounds Discord DM-open rate-limit exposure). */
+export const FLEET_POINTS_MAX_DMS_PER_TICK = 200
 
 // --- Public surface ------------------------------------------------------------------
 
@@ -54,6 +60,10 @@ export interface FleetPointsAccrualResult {
 	recovered: number
 	/** Rows marked terminal ('settled') because their session ended with nothing left. */
 	settled: number
+	/** Session-end DMs delivered (and marked notified this tick). */
+	notified: number
+	/** Session-end DMs attempted but not delivered (discriminated inboxes, throws); retried next tick. */
+	dmFailed: number
 	/** Skipped: owner unresolved (no core account) or another pass currently holds the claim. */
 	skipped: number
 	/** Rows that threw (infra errors, failed RPC); retried next tick. */
@@ -67,7 +77,13 @@ export interface FleetPointsAccrualResult {
  * `pending` regardless of session age (crash recovery). Never throws: failures are
  * counted per row so one bad member can't abort the whole pass.
  */
-export async function runFleetPointsAccrual(env: Env): Promise<FleetPointsAccrualResult> {
+export async function runFleetPointsAccrual(
+	env: Env,
+	options?: {
+		/** Overrides {@link FLEET_POINTS_DMS_ENABLED} for this pass (defaults to the module constant). */
+		dmsEnabled?: boolean
+	}
+): Promise<FleetPointsAccrualResult> {
 	const db = createDb(env.DATABASE_URL)
 	const now = new Date()
 	const lookbackCutoff = new Date(
@@ -104,6 +120,8 @@ export async function runFleetPointsAccrual(env: Env): Promise<FleetPointsAccrua
 		credited: 0,
 		recovered: 0,
 		settled: 0,
+		notified: 0,
+		dmFailed: 0,
 		skipped: 0,
 		failed: 0,
 	}
@@ -156,7 +174,91 @@ export async function runFleetPointsAccrual(env: Env): Promise<FleetPointsAccrua
 		}
 	}
 
+	// Session-end DMs (silent mid-session, one DM per member per fleet): a 'settled' row
+	// is a fully reconciled fleet session, so its cumulative `pointsCredited` is the exact
+	// session total. DMs are best-effort — an undelivered DM must never affect a credit;
+	// the row stays `notifiedAt IS NULL`, which keeps it in this sweep's work-list until
+	// delivered (the tick re-runs it; the 48h session sweep already bounds the work-list,
+	// so no separate reconcile cron is needed — the same house pattern as pmLedger dedupe).
+	const dmsEnabled = options?.dmsEnabled ?? FLEET_POINTS_DMS_ENABLED
+	if (dmsEnabled) {
+		const dmBudget = Math.min(Math.max(budget, 0), FLEET_POINTS_MAX_DMS_PER_TICK)
+		const unnotified =
+			dmBudget > 0
+				? await db
+						.select()
+						.from(fleetPointCredits)
+						.where(
+							and(eq(fleetPointCredits.status, 'settled'), isNull(fleetPointCredits.notifiedAt))
+						)
+						.limit(dmBudget)
+				: []
+		for (const row of unnotified) {
+			if (!row.userId) continue // settled rows always have an owner; defensive no-op
+			try {
+				const delivered = await notifySettledMember(env, db, row)
+				if (delivered) {
+					results.notified += 1
+				} else {
+					results.dmFailed += 1
+				}
+			} catch (error) {
+				results.dmFailed += 1
+				logger.warn('[Fleets:Points] Session-end DM threw', {
+					trackingSessionId: row.trackingSessionId,
+					characterId: row.characterId,
+					error: error instanceof Error ? error.message : String(error),
+				})
+			}
+		}
+	}
+
 	return results
+}
+
+/**
+ * The session-end DM copy for a fully reconciled fleet session. One message, plain text,
+ * no mentions (`allowEveryone: false`) — the recipient's wallet ledger holds the line items.
+ */
+export function buildFleetPointsDm(points: bigint | string, creditedSeconds: number): string {
+	const minutes = Math.max(0, Math.floor(creditedSeconds / 60))
+	return `You earned **${points.toString()} points** for ${minutes} min of fleet participation — spend them in prediction markets.`
+}
+
+/**
+ * DM one settled member their session total and, once delivered, mark the row notified.
+ * A closed inbox / Discord failure returns false and leaves `notifiedAt` NULL so the
+ * sweep retries next tick — delivery, not the credit, is the retry unit.
+ */
+async function notifySettledMember(
+	env: Env,
+	db: ReturnType<typeof createDb>,
+	row: FleetPointCredit
+): Promise<boolean> {
+	// Every credited row has a resolved owner; the caller also guards. Defensive no-op.
+	if (!row.userId) {
+		return false
+	}
+	const discord = getStub<Discord>(env.DISCORD, 'default')
+	const result = await discord.sendDirectMessage(row.userId, {
+		content: buildFleetPointsDm(row.pointsCredited, row.creditedSeconds),
+		allowEveryone: false,
+	})
+	if (!result.success) {
+		logger.warn('[Fleets:Points] Session-end DM failed', {
+			trackingSessionId: row.trackingSessionId,
+			characterId: row.characterId,
+			userId: row.userId,
+			error: result.error,
+			retryable: result.retryable,
+		})
+		return false
+	}
+	await db
+		.update(fleetPointCredits)
+		.set({ notifiedAt: new Date() })
+		.where(eq(fleetPointCredits.id, row.id))
+	return true
 }
 
 // --- Per-(session, character) credit ---------------------------------------------------

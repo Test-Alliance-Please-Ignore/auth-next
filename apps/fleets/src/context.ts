@@ -8,6 +8,7 @@ export type Env = SharedHonoEnv & {
 	FLEET_MONITOR: DurableObjectNamespace
 	PREDICTION_MARKETS: DurableObjectNamespace
 	CORE: DurableObjectNamespace
+	DISCORD: DurableObjectNamespace
 	EVE_TOKEN_STORE: DurableObjectNamespace
 	ESI: DurableObjectNamespace
 	ESI_TYPE_RESOLVER: DurableObjectNamespace

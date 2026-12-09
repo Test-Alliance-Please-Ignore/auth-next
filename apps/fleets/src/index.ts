@@ -176,7 +176,14 @@ export default {
 
 		if (event.cron === FLEET_POINTS_TICK_CRON) {
 			const result = await runFleetPointsAccrual(env)
-			if (result.credited > 0 || result.recovered > 0 || result.settled > 0 || result.failed > 0) {
+			if (
+				result.credited > 0 ||
+				result.recovered > 0 ||
+				result.settled > 0 ||
+				result.notified > 0 ||
+				result.dmFailed > 0 ||
+				result.failed > 0
+			) {
 				logger.info('[Fleets:Points] Fleet points accrual pass', result)
 			}
 			return

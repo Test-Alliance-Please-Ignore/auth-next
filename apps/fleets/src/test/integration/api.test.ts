@@ -75,6 +75,7 @@ function createEnv(): Env {
 		FLEET_MONITOR: {} as DurableObjectNamespace,
 		PREDICTION_MARKETS: {} as DurableObjectNamespace,
 		CORE: {} as DurableObjectNamespace,
+		DISCORD: {} as DurableObjectNamespace,
 		EVE_TOKEN_STORE: {} as DurableObjectNamespace,
 		ESI: {} as DurableObjectNamespace,
 		ESI_TYPE_RESOLVER: {} as DurableObjectNamespace,

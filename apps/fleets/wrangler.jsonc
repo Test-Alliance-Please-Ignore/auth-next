@@ -39,6 +39,12 @@
 				"script_name": "core"
 			},
 			{
+				// Fleet points: session-end DM via the Discord DO (it takes core user ids directly).
+				"name": "DISCORD",
+				"class_name": "Discord",
+				"script_name": "discord"
+			},
+			{
 				"name": "EVE_TOKEN_STORE",
 				"class_name": "EveTokenStore",
 				"script_name": "eve-token-store"

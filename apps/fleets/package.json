@@ -31,6 +31,7 @@
 		"@repo/eve-token-store": "workspace:*",
 		"@repo/eve-types": "workspace:*",
 		"@repo/fleets": "workspace:*",
+		"@repo/discord": "workspace:*",
 		"@repo/hono-helpers": "workspace:*",
 		"@repo/prediction-markets": "workspace:*",
 		"@repo/tools": "workspace:*",

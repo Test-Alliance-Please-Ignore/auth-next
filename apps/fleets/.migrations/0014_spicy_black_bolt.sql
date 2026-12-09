@@ -1,0 +1,1 @@
+ALTER TABLE "fleet_point_credits" ADD COLUMN "notified_at" timestamp;

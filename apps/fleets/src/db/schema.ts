@@ -368,6 +368,8 @@ export const fleetPointCredits = pgTable(
 		pointsCredited: numeric('points_credited').notNull().default('0'),
 		/** Ordinal of the last successful credit; also the idempotency-key discriminator. */
 		creditOrdinal: integer('credit_ordinal').notNull().default(0),
+		/** When the session-end DM was delivered; null keeps the row in the notify sweep's retry work-list. */
+		notifiedAt: timestamp('notified_at'),
 		// --- In-flight (outbox) fields; meaningful only while status = 'pending' ---
 		pendingOrdinal: integer('pending_ordinal'),
 		pendingAmount: numeric('pending_amount'),
