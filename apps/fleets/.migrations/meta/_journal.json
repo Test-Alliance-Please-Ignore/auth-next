@@ -99,6 +99,13 @@
       "when": 1796759592359,
       "tag": "0013_white_elektra",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1796796579648,
+      "tag": "0014_spicy_black_bolt",
+      "breakpoints": true
     }
   ]
 }
